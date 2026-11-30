@@ -57,7 +57,14 @@ def get_requested_days(leave) -> float:
             return float(duration)
         except (TypeError, ValueError):
             pass
-    return float((leave.end_date - leave.start_date).days + 1)
+    # Match leave_balance_service working-day counting (weekdays Mon-Fri).
+    count = 0
+    cursor = leave.start_date
+    while cursor <= leave.end_date:
+        if cursor.weekday() < 5:
+            count += 1
+        cursor += timedelta(days=1)
+    return float(count)
 
 @router.post("/", response_model=Leave)
 async def create_leave_request(
@@ -98,12 +105,41 @@ async def create_leave_request(
             "start_date": {"$lte": end_dt},
             "end_date": {"$gte": start_dt},
         }
-        existing_overlap = await leave_service.collection.find_one(overlap_query)
-        if existing_overlap:
-            raise HTTPException(
-                status_code=400,
-                detail="You already have a pending/approved request for the selected date(s).",
-            )
+        overlaps = await leave_service.collection.find(overlap_query).to_list(length=10)
+        if overlaps:
+            allow_half_day_split = False
+            if len(overlaps) == 1 and leave.request_type == RequestType.LEAVE and leave.duration_days is not None:
+                existing = overlaps[0]
+                ex_req_type = str(existing.get("request_type") or "").lower()
+                ex_leave_type = str(existing.get("leave_type") or "").lower()
+                new_leave_type = str(leave.leave_type.value if leave.leave_type else "").lower()
+                try:
+                    ex_duration = float(existing.get("duration_days"))
+                    new_duration = float(leave.duration_days)
+                except (TypeError, ValueError):
+                    ex_duration = None
+                    new_duration = None
+
+                if (
+                    ex_req_type == "leave"
+                    and {ex_leave_type, new_leave_type} == {"sick", "unpaid"}
+                    and ex_duration is not None
+                    and new_duration is not None
+                    and abs((ex_duration % 1) - 0.5) < 1e-6
+                    and abs((new_duration % 1) - 0.5) < 1e-6
+                ):
+                    raw_ex_start = existing.get("start_date")
+                    raw_ex_end = existing.get("end_date")
+                    ex_start = raw_ex_start.date() if isinstance(raw_ex_start, datetime) else date.fromisoformat(str(raw_ex_start)[:10])
+                    ex_end = raw_ex_end.date() if isinstance(raw_ex_end, datetime) else date.fromisoformat(str(raw_ex_end)[:10])
+                    if max(ex_start, leave.start_date) == min(ex_end, leave.end_date):
+                        allow_half_day_split = True
+
+            if not allow_half_day_split:
+                raise HTTPException(
+                    status_code=400,
+                    detail="You already have a pending/approved request for the selected date(s).",
+                )
 
     if str(leave.request_type).lower() == "wfh":
         for month_start, month_end in iter_month_ranges(leave.start_date, leave.end_date):
